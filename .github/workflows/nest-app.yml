@@ -34,7 +34,7 @@ env:
   AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
   AWS_REGION: us-east-1
   AWS_ACCOUNT_ID: 202202722931
-  TERRAFORM_ACTION: destroy
+  TERRAFORM_ACTION: apply
   PROJECT_NAME: nest
   ENVIRONMENT: dev
   RECORD_NAME: www
@@ -122,6 +122,9 @@ jobs:
           PERSONAL_ACCESS_TOKEN: ${{ secrets.PERSONAL_ACCESS_TOKEN }}
         run: bash ./build-image.sh
 
+      # NEW: show which PHP ended up in the image
+      - name: Show PHP version in the image
+        run: docker run --rm --entrypoint php ${{ env.IMAGE_NAME }}:${{ env.IMAGE_TAG }} -v
       - name: Scan Docker image for vulnerabilities
         uses: aquasecurity/trivy-action@master
         with:

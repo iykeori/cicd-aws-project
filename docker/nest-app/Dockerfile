@@ -58,7 +58,16 @@ RUN curl -s https://packagecloud.io/install/repositories/github/git-lfs/script.r
     && git lfs install
 
 # Install Apache, PHP and required extensions
-RUN dnf install -y httpd php php-cli php-fpm php-mysqlnd php-bcmath php-ctype php-fileinfo php-json php-mbstring php-openssl php-pdo php-gd php-tokenizer php-xml php-curl
+# RUN dnf install -y httpd php php-cli php-fpm php-mysqlnd php-bcmath php-ctype php-fileinfo php-json php-mbstring php-openssl php-pdo php-gd php-tokenizer php-xml php-curl
+
+# Pin PHP 8.4: plain "php" now installs 8.5, which this Laravel version can't run
+RUN dnf install -y httpd php8.4 php8.4-cli php8.4-fpm php8.4-mysqlnd php8.4-bcmath \
+    php8.4-mbstring php8.4-gd php8.4-xml php8.4-pdo
+
+# Fail the build if any extension the app needs is missing
+RUN php -v && for ext in ctype fileinfo json openssl tokenizer curl mbstring pdo_mysql bcmath gd xml; do \
+      php -m | grep -qix "$ext" || { echo "Missing PHP extension: $ext"; exit 1; }; \
+    done
 
 # Update memory_limit and max_execution_time in php.ini
 RUN sed -i '/^memory_limit =/ s/=.*$/= 256M/' /etc/php.ini \
@@ -109,6 +118,7 @@ RUN --mount=type=secret,id=rds_db_password \
     RDS_DB_PASSWORD=$(cat /run/secrets/rds_db_password) && \
     sed -i "/^APP_NAME=/ s|=.*$|=${PROJECT_NAME}-${ENVIRONMENT}|" .env && \
     sed -i "/^APP_URL=/ s|=.*$|=https://${RECORD_NAME}.${DOMAIN_NAME}/|" .env && \
+    sed -i "/^APP_DEBUG=/ s|=.*$|=false|" .env && \
     sed -i "/^DB_HOST=/ s|=.*$|=${RDS_ENDPOINT}|" .env && \
     sed -i "/^DB_DATABASE=/ s|=.*$|=${RDS_DB_NAME}|" .env && \
     sed -i "/^DB_USERNAME=/ s|=.*$|=${RDS_DB_USERNAME}|" .env && \
