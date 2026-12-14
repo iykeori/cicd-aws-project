@@ -124,6 +124,17 @@ RUN --mount=type=secret,id=rds_db_password \
     sed -i "/^DB_USERNAME=/ s|=.*$|=${RDS_DB_USERNAME}|" .env && \
     sed -i "/^DB_PASSWORD=/ s|=.*$|=${RDS_DB_PASSWORD}|" .env
 
+
+# ================================================================
+# Encrypt the database connection (MySQL 9.7 rejects plain connections)
+# ================================================================
+
+# Download Amazon's RDS certificate bundle, so PHP can verify it's really our RDS
+RUN curl -fsSL https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem \
+      -o /etc/pki/tls/certs/rds-global-bundle.pem && \
+    sed -i '/^MYSQL_ATTR_SSL_CA=/d' .env && \
+    echo 'MYSQL_ATTR_SSL_CA=/etc/pki/tls/certs/rds-global-bundle.pem' >> .env
+
 # ================================================================
 # Replace the AppServiceProvider.php file
 # ================================================================
