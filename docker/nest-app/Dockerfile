@@ -165,5 +165,4 @@ RUN chmod +x /usr/local/bin/start-services.sh && \
     sed -i 's/\r$//' /usr/local/bin/start-services.sh
 
 # Run the script to start both PHP-FPM and Apache
-#CMD ["/usr/local/bin/start-services.sh"]
-CMD ["sh", "-c", "echo 'deliberate failure for rollback test'; exit 1"]
+CMD ["/usr/local/bin/start-services.sh"]
