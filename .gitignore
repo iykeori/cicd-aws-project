@@ -35,3 +35,8 @@ override.tf.json
 # Ignore CLI configuration files
 .terraformrc
 terraform.rc
+# Saved plan files (terraform plan -out=tfplan)
+*.tfplan
+
+# Mac Finder junk
+.DS_Store

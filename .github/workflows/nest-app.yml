@@ -1,22 +1,24 @@
 # ============================================================
-# GitHub Actions CI/CD Pipeline: Deploy Nest App to AWS ECS
+# CI/CD pipeline: deploy the Nest app to AWS ECS Fargate
 # ============================================================
-# This workflow automates:
-#   1. Provisioning AWS infrastructure with Terraform
-#   2. Building, scanning, and pushing a Docker image to ECR
-#   3. Creating a new ECS task definition revision
-#   4. Restarting the ECS Fargate service
-#   5. Testing application health
-#   6. Monitoring the deployment
-#   7. Rolling back on failure
-#   8. Sending Slack notifications
+#   Job 1  Build AWS infrastructure (Terraform)
+#   Job 2  Build, scan (Trivy) and push the Docker image to ECR
+#   Job 3  Register a new task definition revision (new image)
+#   Job 4  Deploy it to the ECS service and wait until stable
+#   Job 5  Test the website (HTTP 200)
+#   Job 6  Check running tasks == desired tasks
+#   Job 7  Roll back to the previous revision if 4-6 failed
+#   Job 8  Send a Slack message with the result
+#
+# AWS login: OIDC. No AWS keys are stored in GitHub. Each job asks
+# GitHub for a signed token and swaps it for 1-hour AWS credentials
+# (role in the repo variable AWS_ROLE_ARN, created by oidc/).
+# Secrets (DB password, GitHub token) are read from AWS Secrets Manager.
+# Set TERRAFORM_ACTION to "destroy" to tear everything down.
 # ============================================================
 
 name: Deploy Nest App to AWS ECS
 
-# --------------------------------------------------------------
-# TRIGGER: When should this workflow run?
-# --------------------------------------------------------------
 on:
   push:
     branches:
@@ -26,15 +28,22 @@ on:
       - "docker/nest-app/**"
       - "terraform-modules/nest-app/**"
 
-# --------------------------------------------------------------
-# ENVIRONMENT VARIABLES: Shared across all jobs
-# --------------------------------------------------------------
+# Needed for OIDC: lets each job request an identity token from GitHub
+permissions:
+  id-token: write
+  contents: read
+
+# Only one run at a time: two runs would fight over the Terraform state lock
+concurrency:
+  group: deploy-nest
+  cancel-in-progress: false
+
 env:
-  AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
-  AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
   AWS_REGION: us-east-1
-  AWS_ACCOUNT_ID: 202202722931
-  TERRAFORM_ACTION: destroy
+  AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
+  SECRET_NAME: dev-secrets
+  TERRAFORM_ACTION: apply # change to "destroy" to tear down
+  TF_DIR: terraform-modules/nest-app # folder with main.tf, providers.tf, backend.tf
   PROJECT_NAME: nest
   ENVIRONMENT: dev
   RECORD_NAME: www
@@ -46,19 +55,34 @@ env:
   RDS_DB_NAME: applicationdb
   RDS_DB_USERNAME: admin
   IMAGE_NAME: nest
-  IMAGE_TAG: latest
+  # A unique tag per commit, so rollback returns to the PREVIOUS image.
+  IMAGE_TAG: ${{ github.sha }}
 
 jobs:
   #--------------------------------------------------------------
-  # JOB 1: Build AWS Infrastructure
-  #-------------------------------------------------------------
+  # JOB 1: Build AWS infrastructure
+  #--------------------------------------------------------------
   deploy_aws_infrastructure:
     name: Build AWS infrastructure
     runs-on: ubuntu-latest
+    outputs:
+      terraform_action: ${{ env.TERRAFORM_ACTION }}
+      domain_name: ${{ steps.tf_outputs.outputs.domain_name }}
+      rds_endpoint: ${{ steps.tf_outputs.outputs.rds_endpoint }}
+      task_definition_name: ${{ steps.tf_outputs.outputs.task_definition_name }}
+      ecs_cluster_name: ${{ steps.tf_outputs.outputs.ecs_cluster_name }}
+      ecs_service_name: ${{ steps.tf_outputs.outputs.ecs_service_name }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Log in to AWS with OIDC
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      # Terraform downloads the shared modules over SSH (git::ssh://...)
       - name: Configure SSH access for Terraform modules
         run: |
           mkdir -p ~/.ssh
@@ -69,302 +93,311 @@ jobs:
       - name: Set up Terraform
         uses: hashicorp/setup-terraform@v3
         with:
-          terraform_version: latest
+          terraform_version: 1.17.3 # pinned (was "latest"): state is already written by 1.17.x
+          terraform_wrapper: false # the wrapper corrupts $(terraform output -raw ...)
 
-      - name: Run Terraform init
-        working-directory: terraform-modules/nest-app
-        run: terraform init -upgrade
+      - name: Terraform init
+        working-directory: ${{ env.TF_DIR }}
+        run: terraform init -upgrade -input=false
 
-      - name: Run Terraform plan
-        working-directory: terraform-modules/nest-app
-        run: terraform plan -no-color
-
-      - name: Run Terraform apply/destroy
-        working-directory: terraform-modules/nest-app
-        run: terraform ${TERRAFORM_ACTION} -auto-approve
-
-      - name: Export Terraform outputs
-        if: env.TERRAFORM_ACTION == 'apply'
-        working-directory: terraform-modules/nest-app
+      - name: Terraform plan
+        working-directory: ${{ env.TF_DIR }}
         run: |
-          echo "DOMAIN_NAME=$(terraform output -raw domain_name | cut -d ':' -f1)" >> $GITHUB_ENV
-          echo "RDS_ENDPOINT=$(terraform output -raw rds_endpoint | cut -d ':' -f1)" >> $GITHUB_ENV
-          echo "ECS_TASK_DEFINITION_NAME=$(terraform output -raw ecs_task_definition_name | cut -d ':' -f1)" >> $GITHUB_ENV
-          echo "ECS_CLUSTER_NAME=$(terraform output -raw ecs_cluster_name | cut -d ':' -f1)" >> $GITHUB_ENV
-          echo "ECS_SERVICE_NAME=$(terraform output -raw ecs_service_name | cut -d ':' -f1)" >> $GITHUB_ENV
+          if [ "$TERRAFORM_ACTION" = "destroy" ]; then
+            terraform plan -destroy -no-color -input=false
+          else
+            terraform plan -no-color -input=false
+          fi
 
-    outputs:
-      terraform_action: ${{ env.TERRAFORM_ACTION }}
-      domain_name: ${{ env.DOMAIN_NAME }}
-      rds_endpoint: ${{ env.RDS_ENDPOINT }}
-      task_definition_name: ${{ env.ECS_TASK_DEFINITION_NAME }}
-      ecs_cluster_name: ${{ env.ECS_CLUSTER_NAME }}
-      ecs_service_name: ${{ env.ECS_SERVICE_NAME }}
+      - name: Terraform ${{ env.TERRAFORM_ACTION }}
+        working-directory: ${{ env.TF_DIR }}
+        run: terraform ${TERRAFORM_ACTION} -auto-approve -input=false
+
+      # Pass values to later jobs (cut removes ":3306" from the RDS endpoint)
+      - name: Export Terraform outputs
+        id: tf_outputs
+        if: env.TERRAFORM_ACTION == 'apply'
+        working-directory: ${{ env.TF_DIR }}
+        run: |
+          echo "domain_name=$(terraform output -raw domain_name)"                       >> "$GITHUB_OUTPUT"
+          echo "rds_endpoint=$(terraform output -raw rds_endpoint | cut -d: -f1)"       >> "$GITHUB_OUTPUT"
+          echo "task_definition_name=$(terraform output -raw ecs_task_definition_name)" >> "$GITHUB_OUTPUT"
+          echo "ecs_cluster_name=$(terraform output -raw ecs_cluster_name)"             >> "$GITHUB_OUTPUT"
+          echo "ecs_service_name=$(terraform output -raw ecs_service_name)"             >> "$GITHUB_OUTPUT"
 
   #--------------------------------------------------------------
-  # JOB 2: Build, Scan, and Push Docker Image to ECR
+  # JOB 2: Build, scan and push the Docker image (x86 runner -> X86_64 image)
   #--------------------------------------------------------------
   build_and_push_image:
     name: Build, scan, and push Docker image to ECR
     needs: deploy_aws_infrastructure
-    if: needs.deploy_aws_infrastructure.outputs.terraform_action != 'destroy'
+    if: needs.deploy_aws_infrastructure.outputs.terraform_action == 'apply'
     runs-on: ubuntu-latest
+    outputs:
+      scan_summary: ${{ steps.summary.outputs.scan_summary }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Log in to AWS with OIDC
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      # Secrets come from Secrets Manager (one source of truth). They are
+      # masked in the logs and only exist inside this one step.
       - name: Build Docker image
         working-directory: ./docker/nest-app
         env:
           DOMAIN_NAME: ${{ needs.deploy_aws_infrastructure.outputs.domain_name }}
           RDS_ENDPOINT: ${{ needs.deploy_aws_infrastructure.outputs.rds_endpoint }}
-          RDS_DB_PASSWORD: ${{ secrets.RDS_DB_PASSWORD }}
-          PERSONAL_ACCESS_TOKEN: ${{ secrets.PERSONAL_ACCESS_TOKEN }}
-        run: bash ./build-image.sh
+        run: |
+          SECRET_JSON=$(aws secretsmanager get-secret-value --secret-id "$SECRET_NAME" \
+            --query SecretString --output text)
+          RDS_DB_PASSWORD=$(echo "$SECRET_JSON" | jq -r '.password')
+          PERSONAL_ACCESS_TOKEN=$(echo "$SECRET_JSON" | jq -r '.personal_access_token')
+          echo "::add-mask::$RDS_DB_PASSWORD"
+          echo "::add-mask::$PERSONAL_ACCESS_TOKEN"
+          export RDS_DB_PASSWORD PERSONAL_ACCESS_TOKEN
+          bash ./build-image.sh
 
-      # NEW: show which PHP ended up in the image
       - name: Show PHP version in the image
         run: docker run --rm --entrypoint php ${{ env.IMAGE_NAME }}:${{ env.IMAGE_TAG }} -v
-      - name: Scan Docker image for vulnerabilities
-        uses: aquasecurity/trivy-action@master
+
+      # Pinned to the full commit SHA of v0.36.0 (old tags were hijacked in 2026)
+      - name: Scan image for vulnerabilities
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           image-ref: ${{ env.IMAGE_NAME }}:${{ env.IMAGE_TAG }}
           severity: CRITICAL,HIGH
-          exit-code: ${{ env.ENVIRONMENT == 'prod' && '1' || '0' }}
+          exit-code: ${{ env.ENVIRONMENT == 'prod' && '1' || '0' }} # block only in prod
           format: json
           output: trivy-report.json
 
-      - name: Generate vulnerability summary
+      - name: Summarise vulnerabilities
+        id: summary
         run: |
           CRITICAL=$(jq '[.Results[]?.Vulnerabilities[]? | select(.Severity=="CRITICAL")] | length' trivy-report.json)
           HIGH=$(jq '[.Results[]?.Vulnerabilities[]? | select(.Severity=="HIGH")] | length' trivy-report.json)
-          TOTAL=$((CRITICAL + HIGH))
-
-          if [ "$TOTAL" -eq 0 ]; then
-            SUMMARY="✅ No vulnerabilities found"
+          if [ $((CRITICAL + HIGH)) -eq 0 ]; then
+            SUMMARY="No critical or high vulnerabilities"
           else
-            SUMMARY="⚠️ ${TOTAL} vulnerabilities found (${CRITICAL} Critical, ${HIGH} High)"
+            SUMMARY="$((CRITICAL + HIGH)) found ($CRITICAL critical, $HIGH high)"
           fi
-
-          echo "SCAN_SUMMARY=$SUMMARY" >> $GITHUB_ENV
+          echo "scan_summary=$SUMMARY" >> "$GITHUB_OUTPUT"
           echo "$SUMMARY"
 
-      - name: Push Docker image to ECR
+      - name: Push image to ECR
         working-directory: ./docker/nest-app
-        run: bash ./push-image.sh
-
-    outputs:
-      scan_summary: ${{ env.SCAN_SUMMARY }}
+        run: |
+          export AWS_ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+          bash ./push-image.sh
 
   #--------------------------------------------------------------
-  # JOB 3: Create New Task Definition Revision
+  # JOB 3: Register a new task definition revision with the new image
   #--------------------------------------------------------------
   create_task_definition_revision:
     name: Create new task definition revision
-    needs:
-      - deploy_aws_infrastructure
-      - build_and_push_image
-    if: needs.deploy_aws_infrastructure.outputs.terraform_action != 'destroy'
+    needs: [deploy_aws_infrastructure, build_and_push_image]
+    if: needs.deploy_aws_infrastructure.outputs.terraform_action == 'apply'
     runs-on: ubuntu-latest
-    steps:
-      - name: Get current task definition revision
-        env:
-          ECS_FAMILY: ${{ needs.deploy_aws_infrastructure.outputs.task_definition_name }}
-        run: |
-          CURRENT_REVISION=$(aws ecs describe-task-definition --task-definition "${ECS_FAMILY}" \
-            --query 'taskDefinition.revision' --output text)
-          echo "CURRENT_TASK_DEFINITION_REVISION=$CURRENT_REVISION" >> $GITHUB_ENV
-
-      - name: Create new task definition revision
-        env:
-          ECS_FAMILY: ${{ needs.deploy_aws_infrastructure.outputs.task_definition_name }}
-          ECS_IMAGE: ${{ env.AWS_ACCOUNT_ID }}.dkr.ecr.${{ env.AWS_REGION }}.amazonaws.com/${{ env.IMAGE_NAME }}:${{ env.IMAGE_TAG }}
-        run: |
-          TASK_DEFINITION=$(aws ecs describe-task-definition --task-definition "${ECS_FAMILY}")
-
-          NEW_TASK_DEFINITION=$(echo "$TASK_DEFINITION" | jq --arg IMAGE "${ECS_IMAGE}" \
-            '.taskDefinition | .containerDefinitions[0].image = $IMAGE |
-            del(.taskDefinitionArn, .revision, .status, .requiresAttributes, .compatibilities, .registeredAt, .registeredBy)')
-
-          NEW_TASK_DEFINITION_REVISION=$(aws ecs register-task-definition --cli-input-json "$NEW_TASK_DEFINITION" | jq '.taskDefinition.revision')
-
-          echo "NEW_TASK_DEFINITION_REVISION=$NEW_TASK_DEFINITION_REVISION" >> $GITHUB_ENV
-
     outputs:
-      new_task_definition_revision: ${{ env.NEW_TASK_DEFINITION_REVISION }}
-      current_task_definition_revision: ${{ env.CURRENT_TASK_DEFINITION_REVISION }}
+      current_revision: ${{ steps.current.outputs.revision }}
+      new_revision: ${{ steps.new.outputs.revision }}
+    env:
+      ECS_FAMILY: ${{ needs.deploy_aws_infrastructure.outputs.task_definition_name }}
+    steps:
+      - name: Log in to AWS with OIDC
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      # Remember what is running now, so rollback knows where to go back to
+      - name: Get current revision
+        id: current
+        run: |
+          REV=$(aws ecs describe-task-definition --task-definition "$ECS_FAMILY" \
+            --query 'taskDefinition.revision' --output text)
+          echo "revision=$REV" >> "$GITHUB_OUTPUT"
+          echo "Current revision: $REV"
+
+      # Copy the current definition, swap the image, drop read-only fields, register
+      - name: Register new revision
+        id: new
+        run: |
+          ACCOUNT=$(aws sts get-caller-identity --query Account --output text)
+          ECS_IMAGE="$ACCOUNT.dkr.ecr.$AWS_REGION.amazonaws.com/$IMAGE_NAME:$IMAGE_TAG"
+          aws ecs describe-task-definition --task-definition "$ECS_FAMILY" \
+          | jq --arg IMAGE "$ECS_IMAGE" '.taskDefinition
+              | .containerDefinitions[0].image = $IMAGE
+              | del(.taskDefinitionArn, .revision, .status, .requiresAttributes,
+                    .compatibilities, .registeredAt, .registeredBy)' > td.json
+          REV=$(aws ecs register-task-definition --cli-input-json file://td.json \
+            --query 'taskDefinition.revision' --output text)
+          echo "revision=$REV" >> "$GITHUB_OUTPUT"
+          echo "New revision: $REV (image tag $IMAGE_TAG)"
 
   #--------------------------------------------------------------
-  # JOB 4: Restart ECS Fargate Service
+  # JOB 4: Deploy the new revision and wait until the service is stable
   #--------------------------------------------------------------
   restart_ecs_service:
     name: Restart ECS Fargate service
-    needs:
-      - deploy_aws_infrastructure
-      - create_task_definition_revision
-    if: needs.deploy_aws_infrastructure.outputs.terraform_action != 'destroy'
+    needs: [deploy_aws_infrastructure, create_task_definition_revision]
+    if: needs.deploy_aws_infrastructure.outputs.terraform_action == 'apply'
     runs-on: ubuntu-latest
+    env:
+      CLUSTER: ${{ needs.deploy_aws_infrastructure.outputs.ecs_cluster_name }}
+      SERVICE: ${{ needs.deploy_aws_infrastructure.outputs.ecs_service_name }}
+      FAMILY: ${{ needs.deploy_aws_infrastructure.outputs.task_definition_name }}
+      REVISION: ${{ needs.create_task_definition_revision.outputs.new_revision }}
     steps:
-      - name: Restart ECS service
-        env:
-          ECS_CLUSTER_NAME: ${{ needs.deploy_aws_infrastructure.outputs.ecs_cluster_name }}
-          ECS_SERVICE_NAME: ${{ needs.deploy_aws_infrastructure.outputs.ecs_service_name }}
-          TASK_DEFINITION_NAME: ${{ needs.deploy_aws_infrastructure.outputs.task_definition_name }}
-          TASK_DEFINITION_REVISION: ${{ needs.create_task_definition_revision.outputs.new_task_definition_revision }}
-        run: |
-          aws ecs update-service --cluster "${ECS_CLUSTER_NAME}" --service "${ECS_SERVICE_NAME}" \
-            --task-definition "${TASK_DEFINITION_NAME}:${TASK_DEFINITION_REVISION}" --force-new-deployment
+      - name: Log in to AWS with OIDC
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
 
-          aws ecs wait services-stable --cluster "${ECS_CLUSTER_NAME}" --service "${ECS_SERVICE_NAME}"
+      - name: Update service and wait
+        run: |
+          aws ecs update-service --cluster "$CLUSTER" --service "$SERVICE" \
+            --task-definition "$FAMILY:$REVISION" --force-new-deployment > /dev/null
+          echo "Waiting for $SERVICE to become stable on revision $REVISION..."
+          aws ecs wait services-stable --cluster "$CLUSTER" --services "$SERVICE"
 
   #--------------------------------------------------------------
-  # JOB 5: Test Application Health
+  # JOB 5: Test the website (no AWS access needed)
   #--------------------------------------------------------------
   test_application:
     name: Test application health
-    needs:
-      - deploy_aws_infrastructure
-      - restart_ecs_service
-    if: needs.deploy_aws_infrastructure.outputs.terraform_action != 'destroy'
+    needs: [deploy_aws_infrastructure, restart_ecs_service]
+    if: needs.deploy_aws_infrastructure.outputs.terraform_action == 'apply'
     runs-on: ubuntu-latest
     steps:
-      - name: Wait for service to stabilize
-        run: sleep 30
-
-      - name: Check application health
+      - name: Check https://www.<domain> returns 200
         env:
-          DOMAIN_NAME: ${{ needs.deploy_aws_infrastructure.outputs.domain_name }}
+          DOMAIN: ${{ needs.deploy_aws_infrastructure.outputs.domain_name }}
         run: |
-          RESPONSE=$(curl -s -o /dev/null -w "%{http_code}" "https://www.${DOMAIN_NAME}")
-          echo "HTTP Status: $RESPONSE"
-
-          if [ "$RESPONSE" -eq 200 ]; then
-            echo "Application is healthy"
-          else
-            echo "Application health check failed"
-            exit 1
-          fi
+          sleep 30   # let the ALB register the new task
+          CODE=$(curl -s -o /dev/null -w "%{http_code}" "https://${RECORD_NAME}.${DOMAIN}" || true)
+          echo "HTTP status: $CODE"
+          [ "$CODE" = "200" ] || { echo "Health check failed"; exit 1; }
 
   #--------------------------------------------------------------
-  # JOB 6: Monitor ECS Deployment
+  # JOB 6: Check running tasks == desired tasks
   #--------------------------------------------------------------
   monitor_deployment:
     name: Monitor ECS deployment
-    needs:
-      - deploy_aws_infrastructure
-      - restart_ecs_service
-    if: needs.deploy_aws_infrastructure.outputs.terraform_action != 'destroy'
+    needs: [deploy_aws_infrastructure, restart_ecs_service]
+    if: needs.deploy_aws_infrastructure.outputs.terraform_action == 'apply'
     runs-on: ubuntu-latest
     steps:
-      - name: Check ECS running tasks
+      - name: Log in to AWS with OIDC
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Compare running and desired counts
         env:
-          ECS_CLUSTER_NAME: ${{ needs.deploy_aws_infrastructure.outputs.ecs_cluster_name }}
-          ECS_SERVICE_NAME: ${{ needs.deploy_aws_infrastructure.outputs.ecs_service_name }}
+          CLUSTER: ${{ needs.deploy_aws_infrastructure.outputs.ecs_cluster_name }}
+          SERVICE: ${{ needs.deploy_aws_infrastructure.outputs.ecs_service_name }}
         run: |
-          RUNNING_COUNT=$(aws ecs describe-services \
-            --cluster "${ECS_CLUSTER_NAME}" \
-            --services "${ECS_SERVICE_NAME}" \
-            --query "services[0].runningCount" \
-            --output text)
-
-          DESIRED_COUNT=$(aws ecs describe-services \
-            --cluster "${ECS_CLUSTER_NAME}" \
-            --services "${ECS_SERVICE_NAME}" \
-            --query "services[0].desiredCount" \
-            --output text)
-
-          echo "Running tasks: $RUNNING_COUNT / Desired tasks: $DESIRED_COUNT"
-
-          if [ "$RUNNING_COUNT" -eq "$DESIRED_COUNT" ]; then
-            echo "All tasks are running successfully"
-          else
-            echo "Task count mismatch - deployment may have issues"
-            exit 1
-          fi
+          read RUNNING DESIRED < <(aws ecs describe-services --cluster "$CLUSTER" --services "$SERVICE" \
+            --query 'services[0].[runningCount,desiredCount]' --output text)
+          echo "Running: $RUNNING / Desired: $DESIRED"
+          [ "$RUNNING" -eq "$DESIRED" ] || { echo "Task count mismatch"; exit 1; }
 
   #--------------------------------------------------------------
-  # JOB 7: Rollback on Failure
+  # JOB 7: Roll back if the deploy, test or monitor failed
+  # Only when a new revision was actually registered.
   #--------------------------------------------------------------
   rollback:
     name: Rollback to previous version
     needs:
-      - deploy_aws_infrastructure
-      - create_task_definition_revision
-      - restart_ecs_service
-      - test_application
-      - monitor_deployment
-    if: failure() && needs.deploy_aws_infrastructure.outputs.terraform_action != 'destroy'
+      [
+        deploy_aws_infrastructure,
+        create_task_definition_revision,
+        restart_ecs_service,
+        test_application,
+        monitor_deployment,
+      ]
+    if: failure() && needs.create_task_definition_revision.result == 'success'
     runs-on: ubuntu-latest
+    env:
+      CLUSTER: ${{ needs.deploy_aws_infrastructure.outputs.ecs_cluster_name }}
+      SERVICE: ${{ needs.deploy_aws_infrastructure.outputs.ecs_service_name }}
+      FAMILY: ${{ needs.deploy_aws_infrastructure.outputs.task_definition_name }}
+      PREVIOUS: ${{ needs.create_task_definition_revision.outputs.current_revision }}
     steps:
-      - name: Rollback ECS service to previous task definition
-        env:
-          ECS_CLUSTER_NAME: ${{ needs.deploy_aws_infrastructure.outputs.ecs_cluster_name }}
-          ECS_SERVICE_NAME: ${{ needs.deploy_aws_infrastructure.outputs.ecs_service_name }}
-          TASK_DEFINITION_NAME: ${{ needs.deploy_aws_infrastructure.outputs.task_definition_name }}
-          PREVIOUS_REVISION: ${{ needs.create_task_definition_revision.outputs.current_task_definition_revision }}
+      - name: Log in to AWS with OIDC
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Redeploy previous revision
         run: |
-          echo "Rolling back to task definition revision: $PREVIOUS_REVISION"
-
-          aws ecs update-service --cluster "${ECS_CLUSTER_NAME}" --service "${ECS_SERVICE_NAME}" \
-            --task-definition "${TASK_DEFINITION_NAME}:${PREVIOUS_REVISION}" --force-new-deployment
-
-          aws ecs wait services-stable --cluster "${ECS_CLUSTER_NAME}" --services "${ECS_SERVICE_NAME}"
-
+          echo "Rolling back to $FAMILY:$PREVIOUS"
+          aws ecs update-service --cluster "$CLUSTER" --service "$SERVICE" \
+            --task-definition "$FAMILY:$PREVIOUS" --force-new-deployment > /dev/null
+          aws ecs wait services-stable --cluster "$CLUSTER" --services "$SERVICE"
           echo "Rollback complete"
 
   #--------------------------------------------------------------
-  # JOB 8: Send Notification
+  # JOB 8: Slack notification (always runs)
   #--------------------------------------------------------------
   notify:
     name: Send notification
     needs:
-      - deploy_aws_infrastructure
-      - build_and_push_image
-      - create_task_definition_revision
-      - restart_ecs_service
-      - test_application
-      - monitor_deployment
-    if: always() && needs.deploy_aws_infrastructure.outputs.terraform_action != 'destroy'
+      [
+        deploy_aws_infrastructure,
+        build_and_push_image,
+        test_application,
+        monitor_deployment,
+        rollback,
+      ]
+    if: always()
     runs-on: ubuntu-latest
     steps:
-      - name: Send Slack notification
-        uses: slackapi/slack-github-action@v2.0.0
+      - name: Work out the result
+        id: result
+        run: |
+          if [ "${{ env.TERRAFORM_ACTION }}" = "destroy" ]; then
+            STATUS="Destroy ${{ needs.deploy_aws_infrastructure.result }}"
+          elif [ "${{ needs.test_application.result }}" = "success" ] && [ "${{ needs.monitor_deployment.result }}" = "success" ]; then
+            STATUS="✅ Deployment successful"
+          elif [ "${{ needs.rollback.result }}" = "success" ]; then
+            STATUS="↩️ Deployment failed - rolled back to previous version"
+          else
+            STATUS="❌ Deployment failed"
+          fi
+          echo "status=$STATUS" >> "$GITHUB_OUTPUT"
+
+      - name: Send Slack message
+        uses: slackapi/slack-github-action@v2.0.0 # the version that already works for you
         with:
           webhook: ${{ secrets.SLACK_WEBHOOK_URL }}
           webhook-type: incoming-webhook
           payload: |
-            {
-              "text": "${{ needs.test_application.result == 'success' && needs.monitor_deployment.result == 'success' && '✅ Deployment Successful' || '❌ Deployment Failed' }}",
-              "blocks": [
-                {
-                  "type": "header",
-                  "text": {
-                    "type": "plain_text",
-                    "text": "${{ needs.test_application.result == 'success' && needs.monitor_deployment.result == 'success' && '✅ Deployment Successful' || '❌ Deployment Failed' }}"
-                  }
-                },
-                {
-                  "type": "section",
-                  "fields": [
-                    { "type": "mrkdwn", "text": "*Project:*\n${{ env.PROJECT_NAME }}" },
-                    { "type": "mrkdwn", "text": "*Environment:*\n${{ env.ENVIRONMENT }}" },
-                    { "type": "mrkdwn", "text": "*Image:*\n${{ env.IMAGE_NAME }}:${{ env.IMAGE_TAG }}" },
-                    { "type": "mrkdwn", "text": "*Triggered by:*\n${{ github.actor }}" }
-                  ]
-                },
-                {
-                  "type": "section",
-                  "text": {
-                    "type": "mrkdwn",
-                    "text": "*Security Scan:*\n${{ needs.build_and_push_image.outputs.scan_summary || 'Scan not available' }}"
-                  }
-                },
-                {
-                  "type": "section",
-                  "text": {
-                    "type": "mrkdwn",
-                    "text": "*Pipeline:* <${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}|View Run>"
-                  }
-                }
-              ]
-            }
+            text: "${{ steps.result.outputs.status }}"
+            blocks:
+              - type: header
+                text:
+                  type: plain_text
+                  text: "${{ steps.result.outputs.status }}"
+              - type: section
+                fields:
+                  - type: mrkdwn
+                    text: "*Project:*\n${{ env.PROJECT_NAME }} (${{ env.ENVIRONMENT }})"
+                  - type: mrkdwn
+                    text: "*Image tag:*\n${{ env.IMAGE_TAG }}"
+                  - type: mrkdwn
+                    text: "*Triggered by:*\n${{ github.actor }}"
+                  - type: mrkdwn
+                    text: "*Security scan:*\n${{ needs.build_and_push_image.outputs.scan_summary || 'not run' }}"
+              - type: section
+                text:
+                  type: mrkdwn
+                  text: "<${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}|View pipeline run>"
