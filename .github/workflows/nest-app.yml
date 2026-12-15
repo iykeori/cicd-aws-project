@@ -42,7 +42,7 @@ env:
   AWS_REGION: us-east-1
   AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
   SECRET_NAME: dev-secrets
-  TERRAFORM_ACTION: apply # change to "destroy" to tear down
+  TERRAFORM_ACTION: destroy # change to "destroy" to tear down
   TF_DIR: terraform-modules/nest-app # folder with main.tf, providers.tf, backend.tf
   PROJECT_NAME: nest
   ENVIRONMENT: dev
