@@ -9,6 +9,7 @@
 #   Job 6  Check running tasks == desired tasks
 #   Job 7  Roll back to the previous revision if 4-6 failed
 #   Job 8  Send a Slack message with the result
+#   Job 9  Apply monitoring: alarms, email alerts, dashboard (Project 10)
 #
 # AWS login: OIDC. No AWS keys are stored in GitHub. Each job asks
 # GitHub for a signed token and swaps it for 1-hour AWS credentials
@@ -27,6 +28,7 @@ on:
       - ".github/workflows/nest-app.yml"
       - "docker/nest-app/**"
       - "terraform-modules/nest-app/**"
+      - "monitoring/**"
 
 # Needed for OIDC: lets each job request an identity token from GitHub
 permissions:
@@ -42,7 +44,7 @@ env:
   AWS_REGION: us-east-1
   AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
   SECRET_NAME: dev-secrets
-  TERRAFORM_ACTION: destroy # change to "destroy" to tear down
+  TERRAFORM_ACTION: apply # change to "destroy" to tear down
   TF_DIR: terraform-modules/nest-app # folder with main.tf, providers.tf, backend.tf
   PROJECT_NAME: nest
   ENVIRONMENT: dev
@@ -308,6 +310,52 @@ jobs:
             --query 'services[0].[runningCount,desiredCount]' --output text)
           echo "Running: $RUNNING / Desired: $DESIRED"
           [ "$RUNNING" -eq "$DESIRED" ] || { echo "Task count mismatch"; exit 1; }
+
+  #--------------------------------------------------------------
+  # JOB 9: Apply monitoring (Project 10), only after a healthy deploy
+  # Separate Terraform state in monitoring/. It only reads the app
+  # stack, so a problem here never triggers a rollback of the app.
+  #--------------------------------------------------------------
+  apply_monitoring:
+    name: Apply monitoring (alarms + dashboard)
+    needs: [deploy_aws_infrastructure, test_application, monitor_deployment]
+    if: needs.deploy_aws_infrastructure.outputs.terraform_action == 'apply'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: monitoring
+    env:
+      TF_VAR_alert_email: ${{ vars.ALERT_EMAIL }}   # repo variable, kept out of Git
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Log in to AWS with OIDC
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.17.3
+          terraform_wrapper: false
+
+      - name: Check the alert email is set
+        run: |
+          [ -n "$TF_VAR_alert_email" ] || { echo "Set the repo variable ALERT_EMAIL"; exit 1; }
+
+      - name: Terraform init
+        run: terraform init -input=false
+
+      - name: Terraform apply
+        run: terraform apply -auto-approve -input=false -no-color
+
+      - name: Show alarm states
+        run: |
+          aws cloudwatch describe-alarms --alarm-name-prefix "${PROJECT_NAME}-${ENVIRONMENT}-" \
+            --query 'MetricAlarms[].[AlarmName,StateValue]' --output table
 
   #--------------------------------------------------------------
   # JOB 7: Roll back if the deploy, test or monitor failed
